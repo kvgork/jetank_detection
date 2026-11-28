@@ -33,10 +33,26 @@ from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.lifecycle import LifecycleNode, TransitionCallbackReturn
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CompressedImage, Image
 from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithPose
 
 from jetank_detection.backends import make_backend
+
+
+def decode_compressed_bgr(msg, cv2):
+    """
+    Decode a ``sensor_msgs/CompressedImage`` to a BGR uint8 ndarray.
+
+    Produces the same layout as ``imgmsg_to_cv2(msg, "bgr8")`` on the raw
+    path. Raises ``ValueError`` if the payload cannot be decoded.
+    """
+    import numpy as np  # noqa: PLC0415 (deferred so the module imports without numpy)
+
+    buf = np.frombuffer(bytes(msg.data), dtype=np.uint8)
+    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError(f"cv2.imdecode failed (format={getattr(msg, 'format', '?')!r})")
+    return img
 
 
 class SockDetectorNode(LifecycleNode):
@@ -49,7 +65,11 @@ class SockDetectorNode(LifecycleNode):
     model_path          : str   explicit model path; overrides sim/real selection
     model_path_sim      : str   model to load when sim=true (Gazebo imagery)
     model_path_real     : str   model to load when sim=false (real camera)
-    input_image_topic   : str   left camera topic
+    input_image_topic   : str   left camera topic (raw base name)
+    input_compressed    : bool  if true, subscribe CompressedImage on
+                                ``<input_image_topic>/compressed`` and decode to
+                                BGR (hardware: camera is compressed_only);
+                                default false = raw Image on input_image_topic
     confidence          : float detection confidence threshold (default 0.5)
     n_frames            : int   frames to process in on-demand action (default 10)
     continuous          : bool  if true, subscribe and publish every frame when active
@@ -84,6 +104,7 @@ class SockDetectorNode(LifecycleNode):
         self._confidence = 0.5
         self._cv2 = None
         self._max_rate_hz = 5.0
+        self._input_compressed = False
         self._last_processed_mono = 0.0
         # Keep the cached confidence in sync with runtime `ros2 param set`.
         self.add_on_set_parameters_callback(self._on_set_parameters)
@@ -102,6 +123,7 @@ class SockDetectorNode(LifecycleNode):
         self.declare_parameter("model_path_sim", "")
         self.declare_parameter("model_path_real", "")
         self.declare_parameter("input_image_topic", "/stereo_camera/left/image_raw")
+        self.declare_parameter("input_compressed", False)
         self.declare_parameter("confidence", 0.5)
         self.declare_parameter("n_frames", 10)
         self.declare_parameter("continuous", False)
@@ -152,6 +174,9 @@ class SockDetectorNode(LifecycleNode):
         )
         self._max_rate_hz = (
             self.get_parameter("max_rate_hz").get_parameter_value().double_value
+        )
+        self._input_compressed = (
+            self.get_parameter("input_compressed").get_parameter_value().bool_value
         )
         try:
             import cv2  # noqa: PLC0415 (deferred so the module imports without cv2)
@@ -223,11 +248,9 @@ class SockDetectorNode(LifecycleNode):
 
         continuous = self.get_parameter("continuous").get_parameter_value().bool_value
         if continuous:
-            topic = (
-                self.get_parameter("input_image_topic").get_parameter_value().string_value
-            )
+            msg_type, topic = self._image_input()
             self._continuous_sub = self.create_subscription(
-                Image, topic, self._continuous_image_callback, 1
+                msg_type, topic, self._continuous_image_callback, 1
             )
             self.get_logger().info(f"Continuous mode enabled: subscribing to {topic}")
 
@@ -304,7 +327,7 @@ class SockDetectorNode(LifecycleNode):
         self._last_processed_mono = now
 
         try:
-            image_bgr = self._bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+            image_bgr = self._to_bgr(msg)
         except Exception as exc:  # noqa: BLE001
             self.get_logger().error(f"cv_bridge conversion failed: {exc}")
             return
@@ -365,7 +388,7 @@ class SockDetectorNode(LifecycleNode):
         timeout: float = goal.timeout if goal.timeout > 0 else 5.0
         min_conf: float = goal.min_confidence if goal.min_confidence > 0 else 0.5
 
-        topic = self.get_parameter("input_image_topic").get_parameter_value().string_value
+        msg_type, topic = self._image_input()
 
         self.get_logger().info(
             f"DetectSocks: collecting {n_frames} frames on {topic} "
@@ -382,7 +405,7 @@ class SockDetectorNode(LifecycleNode):
         if not continuous:
             cbg = ReentrantCallbackGroup()
             tmp_sub = self.create_subscription(
-                Image, topic, self._store_latest, 1, callback_group=cbg
+                msg_type, topic, self._store_latest, 1, callback_group=cbg
             )
 
         deadline = time.monotonic() + timeout
@@ -420,9 +443,7 @@ class SockDetectorNode(LifecycleNode):
                     last_stamp = stamp
 
                 try:
-                    image_bgr = self._bridge.imgmsg_to_cv2(
-                        current_msg, desired_encoding="bgr8"
-                    )
+                    image_bgr = self._to_bgr(current_msg)
                 except Exception as exc:  # noqa: BLE001
                     self.get_logger().warn(f"Frame conversion failed: {exc}")
                     time.sleep(0.01)
@@ -472,6 +493,22 @@ class SockDetectorNode(LifecycleNode):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _image_input(self):
+        """Return ``(msg_type, topic)`` for the image subscription."""
+        topic = self.get_parameter("input_image_topic").get_parameter_value().string_value
+        if self._input_compressed:
+            return CompressedImage, topic.rstrip("/") + "/compressed"
+        return Image, topic
+
+    def _to_bgr(self, msg):
+        """Convert a raw or compressed image message to a BGR ndarray."""
+        if self._input_compressed:
+            cv2 = self._cv2
+            if cv2 is None:
+                import cv2  # noqa: PLC0415
+            return decode_compressed_bgr(msg, cv2)
+        return self._bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
 
     def _build_detection_array(self, detections, header) -> Detection2DArray:
         """Convert a list of :class:`Detection` to a Detection2DArray message."""

@@ -84,6 +84,8 @@ def _install_stubs():
         m = sys.modules.get('sensor_msgs.msg')
         if m is not None and not hasattr(m, 'Image'):
             m.Image = type('Image', (), {})
+        if m is not None and not hasattr(m, 'CompressedImage'):
+            m.CompressedImage = type('CompressedImage', (), {})
 
 
 _install_stubs()
@@ -332,3 +334,54 @@ class TestBuildDetectionArray:
         header = sdn.Detection2DArray().header
         arr = _bare_detector()._build_detection_array([], header)
         assert list(arr.detections) == []
+
+
+# ---------------------------------------------------------------------------
+# F6.3: compressed input (decode helper + subscription selection)
+# ---------------------------------------------------------------------------
+
+class _FakeParam:
+    def __init__(self, v):
+        self.string_value = v
+
+    def get_parameter_value(self):
+        return self
+
+
+class TestCompressedInput:
+    def _node(self, compressed):
+        node = _bare_detector()
+        node._input_compressed = compressed
+        node.get_parameter = lambda name: _FakeParam('/cam/left/image_raw')
+        return node
+
+    def test_default_keeps_raw_subscription(self):
+        node = self._node(False)
+        msg_type, topic = node._image_input()
+        assert msg_type is sdn.Image
+        assert topic == '/cam/left/image_raw'
+
+    def test_compressed_subscribes_compressed_topic(self):
+        msg_type, topic = self._node(True)._image_input()
+        assert msg_type is sdn.CompressedImage
+        assert topic == '/cam/left/image_raw/compressed'
+
+    def test_decode_roundtrip(self):
+        cv2 = pytest.importorskip('cv2')
+        np = pytest.importorskip('numpy')
+        img = np.zeros((48, 64, 3), dtype=np.uint8)
+        img[:, :32] = (200, 40, 40)  # flat colours survive JPEG closely
+        img[:, 32:] = (30, 30, 220)
+        ok, enc = cv2.imencode('.jpg', img)
+        assert ok
+        msg = types.SimpleNamespace(data=enc.tobytes(), format='jpeg')
+        out = sdn.decode_compressed_bgr(msg, cv2)
+        assert out.shape == img.shape and out.dtype == np.uint8
+        assert np.abs(out[10:40, 5:25].astype(int) - img[10:40, 5:25]).max() < 12
+
+    def test_decode_garbage_raises(self):
+        cv2 = pytest.importorskip('cv2')
+        pytest.importorskip('numpy')
+        msg = types.SimpleNamespace(data=b'not an image', format='jpeg')
+        with pytest.raises(ValueError):
+            sdn.decode_compressed_bgr(msg, cv2)

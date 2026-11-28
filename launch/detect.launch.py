@@ -71,6 +71,12 @@ def generate_launch_description():
         default_value="/stereo_camera/left/image_raw",
         description="Input image topic (left camera)",
     )
+    declare_input_compressed = DeclareLaunchArgument(
+        "input_compressed",
+        default_value="false",
+        description="If true, subscribe CompressedImage on <input_image_topic>/compressed "
+        "(real robot: camera publishes compressed only)",
+    )
     declare_n_frames = DeclareLaunchArgument(
         "n_frames",
         default_value="10",
@@ -91,6 +97,7 @@ def generate_launch_description():
                 "confidence": LaunchConfiguration("confidence"),
                 "debug": LaunchConfiguration("debug"),
                 "input_image_topic": LaunchConfiguration("input_image_topic"),
+                "input_compressed": LaunchConfiguration("input_compressed"),
                 "n_frames": LaunchConfiguration("n_frames"),
             }
         ],
@@ -107,6 +114,7 @@ def generate_launch_description():
             declare_confidence,
             declare_debug,
             declare_input_topic,
+            declare_input_compressed,
             declare_n_frames,
             sock_detector_node,
         ]
